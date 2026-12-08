@@ -21,8 +21,11 @@
 //   - take-profit: close value reaches cost * (1 + takeProfit)
 //   - stop-loss: close value falls to cost * (1 - stopLoss)
 //   - trailing stop: once the value peaked at cost * (1 + trailArm), exit below peak * (1 - trail)
-//   - fade: net SOL over the fade window turns sufficiently negative
-//   - big sell: one recorded sell of at least bigSellSol SOL
+//   - fade: net SOL over the fade window turns sufficiently negative — but ONLY while the
+//     position is underwater (value below cost). A winner that is still above cost keeps
+//     running through ordinary sell flow; cutting it on a fade is what used to kill the
+//     pop before the take-profit could fire. Same gate for the big-sell exit.
+//   - big sell: one recorded sell of at least bigSellSol SOL, again only while underwater
 //   - stale: held longer than maxHold slots without ever reaching the trailing arm
 //
 // The bot also keeps a small probe backstop: if its own fills or coins fall behind a pace set in
@@ -84,6 +87,8 @@ export interface Params {
   /** Exit when net SOL over the fade window falls below -fadeNetSol. */
   fadeWindow: number;
   fadeNetSol: number;
+  /** Fade and big-sell exits only fire while the position is below this value/cost ratio. */
+  exitGateRatio: number;
   /** Exit on any single recorded sell of at least this many SOL. */
   bigSellSol: number;
   /** Exit after this many slots held (unless the trailing arm was reached). */
@@ -104,7 +109,11 @@ export interface Params {
 
 // Settings traded with. Chosen on the dev window with the local replay sim, preferring flat
 // regions of the grid over a single best cell, and checked for a positive net in both halves
-// of the window before being kept.
+// of the window before being kept. The r2 change: fade and big-sell exits are gated to
+// underwater positions (exitGateRatio 1.0, a principled breakeven line, not a tuned value),
+// take-profit raised to +70% so gated winners can reach it, stop-loss widened to -12%, and
+// the fade threshold tightened to 1 SOL so losers are still cut fast. Local sim: +0.656 SOL,
+// +0.265 / +0.391 across the two halves (v1: +0.215, +0.028 / +0.187).
 export const DEFAULT_PARAMS: Params = {
   window: 30,
   minAge: 30,
@@ -125,12 +134,13 @@ export const DEFAULT_PARAMS: Params = {
   stakeSol: 0.4,
   minBuySol: 0.05,
   buySlipBps: 1000,
-  takeProfit: 0.1,
-  stopLoss: 0.08,
+  takeProfit: 0.7,
+  stopLoss: 0.12,
   trail: 0.15,
   trailArm: 0.08,
   fadeWindow: 20,
-  fadeNetSol: 2,
+  fadeNetSol: 1,
+  exitGateRatio: 1,
   bigSellSol: 5,
   maxHold: 500,
   cooldown: 200,
@@ -332,8 +342,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (!exit && value >= cost * (1 + p.takeProfit)) exit = true;
         if (!exit && value <= cost * (1 - p.stopLoss)) exit = true;
         if (!exit && armed && ratio < h.peakRatio * (1 - p.trail)) exit = true;
-        if (!exit && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && bigSell.has(mint)) exit = true;
+        if (!exit && ratio < p.exitGateRatio && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
+        if (!exit && ratio < p.exitGateRatio && bigSell.has(mint)) exit = true;
         if (!exit && now - h.opened > p.maxHold) exit = true;
         if (!exit) continue;
         h.exiting = true;

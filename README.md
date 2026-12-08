@@ -16,10 +16,13 @@ A deterministic flow scalper on young pump.fun coins, tuned on the dev replay
   ≥3% rise toward the window high, and accelerating flow (second half of the
   window buying at least as hard as the first). Entry only on real SOL reserves
   between 1 and 50, sized 0.4 SOL per trade (capped at 1% of real reserve).
-- **Exits:** take-profit +10%, stop-loss −8%, a 15% trailing stop armed at +8%,
-  a flow-fade exit (net flow below 2 SOL over 20 slots), a big-sell exit
-  (a single sell ≥5 SOL in one slot), and a 500-slot max hold. Positions are
-  never left open past the hold, so all five slots keep turning over.
+- **Exits:** take-profit +70%, stop-loss −12%, a 15% trailing stop armed at +8%,
+  a flow-fade exit (net flow below 1 SOL over 20 slots) and a big-sell exit
+  (a single sell ≥5 SOL in one slot) — the last two fire ONLY while the position is
+  underwater (value below cost). A winner above cost keeps running through ordinary
+  sell flow instead of being cut on a fade before the take-profit can fire; that
+  gating is the r2 change, and it is what lets the pop reach +70%. A 500-slot max
+  hold. Positions are never left open past the hold, so all five slots keep turning over.
 - **Guardrail pacing:** the harness requires at least 20 distinct mints with
   round trips of ≥0.01 SOL. The signal trades ~34 coins on the dev window; a
   tiny 0.01 SOL probe backstop tops the count up to 25 coins on pace if the
@@ -27,9 +30,11 @@ A deterministic flow scalper on young pump.fun coins, tuned on the dev replay
 - **Determinism:** no clock, no randomness, no I/O. Every decision derives from
   the `hello` seed and the batch stream, so two runs produce identical logs.
 
-Local sim on the dev window: **+0.215 SOL** net PnL, 39 trips, 9 wins, max
-drawdown 0.5% of capital, 34 coins traded — positive in both halves of the
-window (+0.028 / +0.187).
+Local sim on the dev window: **+0.656 SOL** net PnL, 39 trips, 7 wins, max
+drawdown 1.0% of capital, 34 coins traded — positive in both halves of the
+window (+0.265 / +0.391). The v1 entry scored +0.215 SOL on the same window
+(+0.028 / +0.187); the r2 gain comes from the exit gating, not from looser
+entries (loosening the entry was tested and lost money: +0.151 at 52 trips).
 
 ## Run it
 
