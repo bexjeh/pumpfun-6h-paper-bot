@@ -1,12 +1,16 @@
-// First-light flow scalper for the pump.fun bonding-curve replay.
+// First-light flow scalper for the pump.fun bonding-curve replay, r3.
 //
 // A fresh pump.fun coin is at its most predictable in its first minutes: strong early buy flow
 // with broad participation usually means one short pop before the tape rolls over, and most coins
 // then bleed for the rest of their life. So this bot only buys young coins, in one fixed stake,
-// and gets out fast: a modest take-profit, a very tight stop, a short maximum hold, and an exit as
-// soon as sellers take the tape over. No pyramiding, no riding, no averaging down. The losers are
-// cut to about the cost of the round-trip fees; the winners are the coins whose pop clears the
-// take-profit before the stop fires.
+// and gets out fast: a tight stop, a short maximum hold, and an exit as soon as sellers take
+// the tape over. r3 changes how winners are handled: the take-profit is switched practically
+// off (100x) and the trailing stop does the winning instead, widened to 35% so a runner can
+// breathe; and a winner that is still making new highs while fresh SOL keeps flowing in gets
+// added to — a breakout-gated DCA that only buys while the position is above cost, flow over
+// the fade window is still positive, and the last price sits within 2% of the tape's all-time
+// high. The losers are still cut to about the cost of the round-trip fees; the winners are the
+// coins whose pop keeps running while the trailing stop trails 35% behind the peak.
 //
 // Entry signal (all on the tape since the coin's CreateEvent, over a short rolling window):
 //   - the coin is young (between minAge and maxAge slots old)
@@ -17,8 +21,19 @@
 //   - no single wallet dominates the window's buys (maxBuyerShare)
 //   - the curve holds enough real SOL to exit into, but is not already a mature curve
 //
-// Exit (sell the whole position on the first trigger):
-//   - take-profit: close value reaches cost * (1 + takeProfit)
+// DCA adds (after entries, before the probe pacing): for a held coin whose buy has filled and
+// that is not already exiting, while invested is below dcaMaxPerCoin and no order for the mint
+// is pending, add dcaAddSol when all three gates hold — value/cost at or above dcaMinRatio,
+// net SOL over the fade window above dcaFlowMin, and the last price at or above dcaAthRatio
+// times the tape's all-time high trade price. Each add is capped by 0.9% of the curve's real
+// quote reserves, by the per-coin cap, by total exposure, and by free cash.
+//
+// Exit (sell the whole position on the first trigger, except the first take-profit):
+//   - take-profit: close value reaches cost * (1 + takeProfit) — at 100x this is off in
+//     practice; the trailing stop is the winner's exit
+//   - first take-profit: the first time value reaches cost * (1 + tp1), sell tp1Frac of the
+//     tokens and keep riding the rest (at tp1 = 10 this is off in practice, but the
+//     machinery is in place)
 //   - stop-loss: close value falls to cost * (1 - stopLoss)
 //   - trailing stop: once the value peaked at cost * (1 + trailArm), exit below peak * (1 - trail)
 //   - fade: net SOL over the fade window turns sufficiently negative — but ONLY while the
@@ -70,7 +85,7 @@ export interface Params {
   /** Curve real SOL bounds at entry. */
   minRqSol: number;
   maxRqSol: number;
-  /** SOL per position (one buy, no adds). */
+  /** SOL per first buy (DCA may add up to dcaMaxPerCoin per coin). */
   stakeSol: number;
   /** Smallest buy worth sending. */
   minBuySol: number;
@@ -105,15 +120,31 @@ export interface Params {
   paceSecs: number;
   probeSol: number;
   maxProbes: number;
+  /** DCA: SOL added per batch while the breakout gates hold. */
+  dcaAddSol: number;
+  /** DCA: most SOL invested in one coin, first buy and adds included. */
+  dcaMaxPerCoin: number;
+  /** DCA: only add while value/cost is at or above this ratio. */
+  dcaMinRatio: number;
+  /** DCA: net SOL over the fade window must exceed this to add. */
+  dcaFlowMin: number;
+  /** DCA: only add while the last price is at least this share of the tape ATH. */
+  dcaAthRatio: number;
+  /** First take-profit: sell this fraction of the tokens at cost * (1 + tp1). */
+  tp1: number;
+  tp1Frac: number;
 }
 
 // Settings traded with. Chosen on the dev window with the local replay sim, preferring flat
 // regions of the grid over a single best cell, and checked for a positive net in both halves
-// of the window before being kept. The r2 change: fade and big-sell exits are gated to
-// underwater positions (exitGateRatio 1.0, a principled breakeven line, not a tuned value),
-// take-profit raised to +70% so gated winners can reach it, stop-loss widened to -12%, and
-// the fade threshold tightened to 1 SOL so losers are still cut fast. Local sim: +0.656 SOL,
-// +0.265 / +0.391 across the two halves (v1: +0.215, +0.028 / +0.187).
+// of the window before being kept. The r3 change, on top of r2's underwater-gated fade and
+// big-sell exits: take-profit switched practically off (100x) so the trailing stop, widened
+// to 35%, becomes the winner's exit; stop-loss widened to -20%; the fade threshold loosened
+// to 3 SOL and the big-sell threshold tightened to 2 SOL; max exposure raised to 10 SOL; and
+// a breakout-gated DCA (add 0.5 SOL while value/cost >= 1.1, fade-window flow > 2 SOL, and
+// the last price within 2% of the tape ATH, up to 2 SOL per coin) plus a first take-profit
+// at 10x selling half (off in practice, kept as machinery for later revisions). Local sim:
+// ~+3.97 SOL, +1.08 / +2.90 across the two halves (r2: +0.646, +0.265 / +0.391).
 export const DEFAULT_PARAMS: Params = {
   window: 30,
   minAge: 30,
@@ -134,23 +165,30 @@ export const DEFAULT_PARAMS: Params = {
   stakeSol: 0.4,
   minBuySol: 0.05,
   buySlipBps: 1000,
-  takeProfit: 0.7,
-  stopLoss: 0.12,
-  trail: 0.15,
+  takeProfit: 100,
+  stopLoss: 0.2,
+  trail: 0.35,
   trailArm: 0.08,
   fadeWindow: 20,
-  fadeNetSol: 1,
+  fadeNetSol: 3,
   exitGateRatio: 1,
-  bigSellSol: 5,
+  bigSellSol: 2,
   maxHold: 500,
   cooldown: 200,
   maxEntries: 2,
-  maxExposureSol: 2,
+  maxExposureSol: 10,
   targetCoins: 25,
   targetFills: 60,
   paceSecs: 21_600,
   probeSol: 0.01,
   maxProbes: 1,
+  dcaAddSol: 0.5,
+  dcaMaxPerCoin: 2.0,
+  dcaMinRatio: 1.1,
+  dcaFlowMin: 2,
+  dcaAthRatio: 0.98,
+  tp1: 10,
+  tp1Frac: 0.5,
 };
 
 const LAMPORTS = 1e9;
@@ -172,6 +210,8 @@ interface Tape {
   lastExit: number;
   /** Consecutive batches the entry signal has held on. */
   confirm: number;
+  /** Highest trade price ever seen on this tape. */
+  ath: number;
 }
 
 interface Held {
@@ -184,6 +224,8 @@ interface Held {
   filled: boolean;
   /** Close value at the latest batch (SOL, curve and tx fees deducted). */
   lastValue: number;
+  /** The first take-profit (partial sell) has already been taken. */
+  tp1Done: boolean;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -201,7 +243,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const tapeOf = (mint: Pubkey): Tape => {
     let t = tapes.get(mint);
     if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12, confirm: 0 };
+      t = { created: null, trades: [], entries: 0, lastExit: -1e12, confirm: 0, ath: 0 };
       tapes.set(mint, t);
     }
     return t;
@@ -293,7 +335,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else if (e.event === 'TradeEvent') {
           const t = tapeOf(e.mint);
           const sol = Number(e.sol_amount) / LAMPORTS;
-          t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves) });
+          const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
+          t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price });
+          if (price > t.ath) t.ath = price;
           traded.add(e.mint);
           if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
         }
@@ -312,7 +356,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       const cap = state.hello.caps.max_orders_per_batch;
       const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-      // Exits first: sell the whole position on the first trigger.
+      // Exits first: sell the whole position on the first trigger, except the
+      // first take-profit, which sells only tp1Frac of the tokens.
       for (const [mint, h] of held) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -336,24 +381,27 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const ratio = cost > 0 ? value / cost : 0;
         if (ratio > h.peakRatio) h.peakRatio = ratio;
         h.lastValue = value;
-        let exit = h.exiting;
         const t = tapeOf(mint);
         const armed = h.peakRatio >= 1 + p.trailArm;
-        if (!exit && value >= cost * (1 + p.takeProfit)) exit = true;
-        if (!exit && value <= cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && armed && ratio < h.peakRatio * (1 - p.trail)) exit = true;
-        if (!exit && ratio < p.exitGateRatio && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && ratio < p.exitGateRatio && bigSell.has(mint)) exit = true;
-        if (!exit && now - h.opened > p.maxHold) exit = true;
-        if (!exit) continue;
-        h.exiting = true;
+        let sellFrac = 0;
+        if (h.exiting) sellFrac = 1;
+        else if (!h.tp1Done && ratio >= 1 + p.tp1) { sellFrac = p.tp1Frac; h.tp1Done = true; }
+        else if (value >= cost * (1 + p.takeProfit)) sellFrac = 1;
+        else if (value <= cost * (1 - p.stopLoss)) sellFrac = 1;
+        else if (armed && ratio < h.peakRatio * (1 - p.trail)) sellFrac = 1;
+        else if (ratio < p.exitGateRatio && flow(t, now, p.fadeWindow) < -p.fadeNetSol) sellFrac = 1;
+        else if (ratio < p.exitGateRatio && bigSell.has(mint)) sellFrac = 1;
+        else if (now - h.opened > p.maxHold) sellFrac = 1;
+        if (sellFrac <= 0) continue;
+        if (sellFrac >= 1) h.exiting = true;
         if (pendingByMint.has(mint)) {
           let sellPending = false;
           for (const po of state.pending.values()) if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
           if (sellPending) continue;
         }
         if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
+        const sellTokens = sellFrac >= 1 ? pos.token_amount : (pos.token_amount * BigInt(Math.floor(sellFrac * 1000))) / 1000n;
+        orders.push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: 10_000 });
       }
 
       // Probe round trips: sell the whole probe as soon as its buy has landed.
@@ -396,9 +444,39 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
         free -= amount + tx;
         exposure += amount;
-        held.set(mint, { opened: now, peakRatio: 0, invested: amount, exiting: false, filled: false, lastValue: 0 });
+        held.set(mint, { opened: now, peakRatio: 0, invested: amount, exiting: false, filled: false, lastValue: 0, tp1Done: false });
         t.entries++;
         slotsLeft--;
+      }
+
+      // DCA: add to a winning position while the tape keeps making new highs and
+      // fresh SOL keeps flowing in, up to the per-coin cap.
+      for (const [mint, h] of held) {
+        if (orders.length >= cap) break;
+        if (h.exiting || !h.filled || h.invested >= p.dcaMaxPerCoin) continue;
+        if (pendingByMint.has(mint)) continue;
+        const pos = state.positions.get(mint);
+        const curve = state.curves.get(mint);
+        if (pos === undefined || curve === undefined || curve.complete) continue;
+        if (h.lastValue <= 0 || h.invested <= 0) continue;
+        const costNow = Number(pos.cost_lamports) / LAMPORTS;
+        if (costNow <= 0 || h.lastValue / costNow < p.dcaMinRatio) continue;
+        const t = tapeOf(mint);
+        if (flow(t, now, p.fadeWindow) <= p.dcaFlowMin) continue;
+        // Breakout gate: only add while the tape is at or near its all-time high.
+        const mk = marks.get(mint);
+        const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
+        const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
+        const lastPrice = vq / vt;
+        if (t.ath <= 0 || lastPrice < p.dcaAthRatio * t.ath) continue;
+        const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
+        let amount = Math.min(p.dcaAddSol, rqSol * 0.009, p.dcaMaxPerCoin - h.invested, p.maxExposureSol - exposure);
+        if (amount > free - tx) amount = free - tx;
+        if (amount < p.minBuySol) continue;
+        orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount * LAMPORTS)), max_slippage_bps: p.buySlipBps });
+        free -= amount + tx;
+        exposure += amount;
+        h.invested += amount;
       }
 
       // Guardrail pacing: open a probe when the bot's fills or coins lag the pace.
